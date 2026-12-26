@@ -1,0 +1,33 @@
+name: Build editor APK
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: yairm210/Unciv
+          ref: ca59ac8ac24215eec37aa9c75c47682cff1ba9a3
+          path: unciv
+      - name: Add the editor
+        working-directory: unciv
+        run: git apply ../editor.patch
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: android-actions/setup-android@v4.0.4
+        with:
+          packages: platform-tools
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Build
+        working-directory: unciv
+        run: ./gradlew :android:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unciv-editor-apk
+          path: unciv/android/build/outputs/apk/debug/*.apk
