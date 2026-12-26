@@ -1,0 +1,575 @@
+diff --git a/android/build.gradle.kts b/android/build.gradle.kts
+index 0be6c51..f3933a6 100644
+--- a/android/build.gradle.kts
++++ b/android/build.gradle.kts
+@@ -52,6 +52,8 @@ android {
+     buildTypes {
+         debug {
+             isDebuggable = true
++            // Lets the editor build sit next to the official Unciv app
++            applicationIdSuffix = ".editor"
+         }
+         release {
+             // If you make this true you get a version of the game that just flat-out doesn't run
+diff --git a/core/src/com/unciv/ui/screens/worldscreen/WorldScreen.kt b/core/src/com/unciv/ui/screens/worldscreen/WorldScreen.kt
+index b31da0c..ea88ea3 100644
+--- a/core/src/com/unciv/ui/screens/worldscreen/WorldScreen.kt
++++ b/core/src/com/unciv/ui/screens/worldscreen/WorldScreen.kt
+@@ -38,6 +38,7 @@ import com.unciv.ui.popups.options.OptionsPopupPages
+ import com.unciv.ui.screens.basescreen.BaseScreen
+ import com.unciv.ui.screens.cityscreen.CityScreen
+ import com.unciv.ui.screens.devconsole.DevConsolePopup
++import com.unciv.ui.screens.worldscreen.editor.IngameEditor
+ import com.unciv.ui.screens.mainmenuscreen.MainMenuScreen
+ import com.unciv.ui.screens.newgamescreen.NewGameScreen
+ import com.unciv.ui.screens.overviewscreen.EmpireOverviewCategories
+@@ -195,6 +196,10 @@ class WorldScreen(
+ 
+     internal val undoHandler = UndoHandler(this)
+ 
++    /** Created at the end of init, as it adds actors on top of the others */
++    internal lateinit var editor: IngameEditor
++        private set
++
+ 
+     init {
+         // notifications are right-aligned, they take up only as much space as necessary.
+@@ -228,6 +233,7 @@ class WorldScreen(
+         battleTable.width = stage.width / 3
+         battleTable.x = stage.width / 3
+         stage.addActor(battleTable)
++        editor = IngameEditor(this)
+ 
+         val tileToCenterOn: HexCoord =
+                 when {
+@@ -471,6 +477,7 @@ class WorldScreen(
+ 
+         showPendingDecision()
+         updateGameplayButtons()
++        editor.update() // after the status buttons are placed
+ 
+         // Late: the task card is fitted into the room left by the widgets around it, so they must have their final size
+         if (uiEnabled) tutorialTaskTable.update()
+@@ -837,6 +844,11 @@ class WorldScreen(
+ 
+     private fun backButtonAndESCHandler() {
+ 
++        if (editor.isOpen) {
++            editor.close()
++            return
++        }
++
+         // Deselect Unit
+         if (bottomUnitTable.selectedUnit != null) {
+             bottomUnitTable.selectUnit()
+diff --git a/core/src/com/unciv/ui/screens/worldscreen/editor/EditorEdits.kt b/core/src/com/unciv/ui/screens/worldscreen/editor/EditorEdits.kt
+new file mode 100644
+index 0000000..4a3e3d1
+--- /dev/null
++++ b/core/src/com/unciv/ui/screens/worldscreen/editor/EditorEdits.kt
+@@ -0,0 +1,68 @@
++package com.unciv.ui.screens.worldscreen.editor
++
++import com.unciv.Constants
++import com.unciv.logic.GameInfo
++import com.unciv.logic.civilization.Civilization
++import com.unciv.logic.map.mapgenerator.RiverGenerator
++import com.unciv.logic.map.tile.RoadStatus
++import com.unciv.logic.map.tile.Tile
++import com.unciv.models.ruleset.tile.Terrain
++import com.unciv.models.ruleset.tile.TerrainType
++
++/** Game state changes made by the in-game editor. Each returns an error message, or null on success. */
++internal object EditorEdits {
++
++    fun setTerrain(tile: Tile, terrain: Terrain): String? {
++        when (terrain.type) {
++            TerrainType.TerrainFeature ->
++                if (terrain.name == Constants.river) RiverGenerator.continueRiverOn(tile)
++                else tile.addTerrainFeature(terrain.name)
++            TerrainType.NaturalWonder -> {
++                if (tile.isCityCenter()) return "Not on a city center"
++                tile.removeTerrainFeatures()
++                tile.naturalWonder = terrain.name
++                tile.baseTerrain = terrain.turnsInto ?: tile.baseTerrain
++            }
++            else -> {
++                // Switching between land and water would strand whatever is on the tile
++                if (terrain.type != tile.getBaseTerrain().type) {
++                    if (tile.isCityCenter() || tile.getUnits().any())
++                        return "Clear units and cities before changing land/water"
++                    tile.removeTerrainFeatures()
++                    tile.removeImprovement()
++                    tile.removeRoad()
++                    tile.tileResource = null
++                }
++                tile.naturalWonder = null
++                tile.baseTerrain = terrain.name
++            }
++        }
++        tile.setTerrainTransients()
++        return null
++    }
++
++    fun clearTerrain(tile: Tile): String? {
++        tile.removeTerrainFeatures()
++        tile.naturalWonder = null
++        for (neighbor in tile.neighbors) tile.setConnectedByRiver(neighbor, false)
++        tile.setTerrainTransients()
++        return null
++    }
++
++    fun setRoad(tile: Tile, road: RoadStatus): String? {
++        if (!tile.isLand) return "Roads need land"
++        tile.setRoadStatus(road, null)
++        return null
++    }
++
++    /** Recalculates what depends on tiles, cities and units */
++    fun refresh(gameInfo: GameInfo, tile: Tile?) {
++        tile?.getCity()?.reassignPopulation()
++        for (civ: Civilization in gameInfo.civilizations) {
++            if (civ.isDefeated() || civ.isSpectator) continue
++            civ.cache.updateViewableTiles()
++            civ.cache.updateCivResources()
++            civ.updateStatsForNextTurn()
++        }
++    }
++}
+diff --git a/core/src/com/unciv/ui/screens/worldscreen/editor/IngameEditor.kt b/core/src/com/unciv/ui/screens/worldscreen/editor/IngameEditor.kt
+new file mode 100644
+index 0000000..c117fd9
+--- /dev/null
++++ b/core/src/com/unciv/ui/screens/worldscreen/editor/IngameEditor.kt
+@@ -0,0 +1,408 @@
++package com.unciv.ui.screens.worldscreen.editor
++
++import com.badlogic.gdx.graphics.Color
++import com.badlogic.gdx.scenes.scene2d.ui.ScrollPane
++import com.badlogic.gdx.scenes.scene2d.ui.Table
++import com.unciv.logic.GameInfo
++import com.unciv.logic.civilization.Civilization
++import com.unciv.logic.civilization.diplomacy.DeclareWarReason
++import com.unciv.logic.civilization.diplomacy.WarType
++import com.unciv.logic.map.tile.RoadStatus
++import com.unciv.logic.map.tile.Tile
++import com.unciv.models.ruleset.tile.TerrainType
++import com.unciv.models.stats.Stat
++import com.unciv.ui.components.extensions.toLabel
++import com.unciv.ui.components.extensions.toTextButton
++import com.unciv.ui.components.input.onClick
++import com.unciv.ui.popups.ToastPopup
++import com.unciv.ui.screens.basescreen.BaseScreen
++import com.unciv.ui.screens.worldscreen.WorldScreen
++import com.unciv.utils.Concurrency
++import com.unciv.view.TileView
++
++/**
++ * In-game world editor, modelled on the Civilization V "Ingame Editor" mod:
++ * an EDIT button under the top bar opens a tabbed panel; pick a tool, then tap the map.
++ */
++class IngameEditor(private val worldScreen: WorldScreen) {
++    private enum class Tab { Terrain, Items, Units, Cities, Players }
++
++    private class Tool(val name: String, val apply: (Tile) -> String?)
++
++    /** Survives the WorldScreen being recreated by undo/redo */
++    private object Session {
++        var isOpen = false
++        var tab = Tab.Terrain
++        var civID = ""
++        var scrollY = 0f
++        /** The game instance the history belongs to - a new turn or a loaded save discards it */
++        var game: GameInfo? = null
++        val undo = ArrayDeque<GameInfo>()
++        val redo = ArrayDeque<GameInfo>()
++    }
++
++    private companion object {
++        /** Each step is a full game copy, so keep this low for phones */
++        const val maxHistory = 8
++    }
++
++    private val gameInfo = worldScreen.gameInfo
++    private var tool: Tool? = null
++    private var restoring = false
++    private var scrollPane: ScrollPane? = null
++
++    private val openButton = "EDIT".toTextButton()
++    private val panel = Table(BaseScreen.skin)
++
++    val isOpen get() = Session.isOpen && isAllowed()
++
++    /** Same rule as the developer console: no editing with other humans in the game */
++    private fun isAllowed() = !gameInfo.gameParameters.isOnlineMultiplayer
++        && gameInfo.civilizations.count { it.isHuman() && !it.isSpectator } <= 1
++
++    init {
++        if (Session.game !== gameInfo) {
++            Session.game = gameInfo
++            Session.undo.clear()
++            Session.redo.clear()
++        }
++        openButton.onClick {
++            Session.isOpen = !Session.isOpen
++            tool = null
++            if (Session.isOpen) worldScreen.bottomUnitTable.selectUnit()
++            worldScreen.shouldUpdate = true
++            rebuild()
++        }
++        panel.background = BaseScreen.skinStrings.getUiBackground(
++            "WorldScreen/Editor", tintColor = Color(0f, 0f, 0f, 0.85f))
++        worldScreen.stage.addActor(panel)
++        worldScreen.stage.addActor(openButton)
++        rebuild()
++    }
++
++    fun close() {
++        Session.isOpen = false
++        tool = null
++        rebuild()
++    }
++
++    /** Called on every screen update to follow the top bar */
++    fun update() {
++        positionButton()
++        // The top bar has no real position before the first update
++        if (isOpen && panel.height != panelHeight()) rebuild()
++    }
++
++    private fun panelHeight() = (openButton.y - 10f).coerceAtLeast(0f)
++
++    /** Sits left of the Next Turn button */
++    private fun positionButton() {
++        openButton.isVisible = isAllowed()
++        openButton.pack()
++        openButton.setPosition(worldScreen.statusButtons.x - openButton.width - 10f,
++            worldScreen.topBar.y - openButton.height - 10f)
++    }
++
++    /** @return true if the editor consumed the tap */
++    fun onTileTapped(tileView: TileView): Boolean {
++        if (!isOpen) return false
++        val current = tool
++        if (current == null) toast("Pick a tool first")
++        else edit(gameInfo.tileMap[tileView.position()], current.apply)
++        return true
++    }
++
++    //region history
++
++    private fun edit(tile: Tile?, action: (Tile) -> String?) {
++        if (tile == null) return
++        perform(tile) { action(tile) }
++    }
++
++    private fun perform(tile: Tile? = null, action: () -> String?) {
++        if (restoring) return
++        val before = gameInfo.clone()
++        val error = try { action() } catch (ex: Exception) { ex.message ?: "Edit failed" }
++        if (error != null) return toast(error)
++        Session.undo.addLast(before)
++        while (Session.undo.size > maxHistory) Session.undo.removeFirst()
++        Session.redo.clear()
++        EditorEdits.refresh(gameInfo, tile)
++        worldScreen.shouldUpdate = true
++        rebuild()
++    }
++
++    private fun travel(from: ArrayDeque<GameInfo>, to: ArrayDeque<GameInfo>) {
++        if (restoring || from.isEmpty()) return
++        restoring = true
++        to.addLast(gameInfo.clone())
++        val target = from.removeLast()
++        Concurrency.run("EditorUndo") {
++            target.setTransients()
++            target.isUpToDate = gameInfo.isUpToDate
++            Session.game = target
++            worldScreen.game.loadGame(target)
++        }
++    }
++
++    //endregion
++    //region panel
++
++    private fun toast(message: String) {
++        ToastPopup(message, worldScreen)
++    }
++
++    private fun selectedCiv(): Civilization =
++        gameInfo.civilizations.firstOrNull { it.civID == Session.civID } ?: worldScreen.viewingCiv
++
++    private fun rebuild() {
++        positionButton()
++        scrollPane?.let { Session.scrollY = it.scrollY }
++        scrollPane = null
++        panel.clear()
++        panel.isVisible = isOpen
++        if (!isOpen) return
++
++        val width = (worldScreen.stage.width * 0.45f).coerceAtMost(420f)
++        panel.setSize(width, panelHeight())
++        panel.setPosition(worldScreen.stage.width - width, 5f)
++        panel.touchable = com.badlogic.gdx.scenes.scene2d.Touchable.enabled
++
++        val header = Table()
++        header.add(button("Undo (${Session.undo.size})") { travel(Session.undo, Session.redo) }).pad(3f)
++        header.add(button("Redo (${Session.redo.size})") { travel(Session.redo, Session.undo) }).pad(3f)
++        panel.add(header).row()
++
++        val tabs = Table()
++        for ((index, tab) in Tab.entries.withIndex()) {
++            tabs.add(button(tab.name, tab == Session.tab) {
++                Session.tab = tab
++                tool = null
++                scrollPane = null
++                Session.scrollY = 0f
++                rebuild()
++            }).pad(2f)
++            if (index == 2) tabs.row()
++        }
++        panel.add(tabs).row()
++        panel.add((tool?.let { "Tap map: ${it.name}" } ?: "No tool selected").toLabel(Color.GOLD)).pad(3f).row()
++
++        val content = Table()
++        content.top()
++        content.defaults().growX().pad(2f)
++        when (Session.tab) {
++            Tab.Terrain -> terrainTab(content)
++            Tab.Items -> itemsTab(content)
++            Tab.Units -> unitsTab(content)
++            Tab.Cities -> citiesTab(content)
++            Tab.Players -> playersTab(content)
++        }
++        val scroll = ScrollPane(content)
++        scrollPane = scroll
++        panel.add(scroll).grow()
++        // Keep the list where it was, so picking a tool doesn't jump back to the top
++        panel.validate()
++        scroll.scrollY = Session.scrollY
++        scroll.updateVisualScroll()
++    }
++
++    private fun button(text: String, highlight: Boolean = false, action: () -> Unit) =
++        text.toTextButton().apply {
++            if (highlight) color = Color.GOLD
++            onClick { action() }
++        }
++
++    private fun Table.action(text: String, highlight: Boolean = false, action: () -> Unit) {
++        add(button(text, highlight, action)).row()
++    }
++
++    private fun Table.heading(text: String) {
++        add(text.toLabel(Color.LIGHT_GRAY)).padTop(8f).row()
++    }
++
++    private fun Table.toolButton(name: String, apply: (Tile) -> String?) {
++        action(name, tool?.name == name) {
++            tool = Tool(name, apply)
++            rebuild()
++        }
++    }
++
++    private fun Table.civPicker() {
++        val civs = gameInfo.civilizations.filterNot { it.isSpectator }
++        val current = selectedCiv()
++        action("Civ: ${current.civName} >", true) {
++            Session.civID = civs[(civs.indexOf(current) + 1) % civs.size].civID
++            tool = null
++            rebuild()
++        }
++    }
++
++    private fun terrainTab(table: Table) {
++        val terrains = gameInfo.ruleset.terrains.values
++        table.toolButton("Clear features") { EditorEdits.clearTerrain(it) }
++        for ((title, types) in listOf(
++            "Base terrain" to listOf(TerrainType.Land, TerrainType.Water),
++            "Features" to listOf(TerrainType.TerrainFeature),
++            "Natural wonders" to listOf(TerrainType.NaturalWonder),
++        )) {
++            table.heading(title)
++            for (terrain in terrains.filter { it.type in types })
++                table.toolButton(terrain.name) { EditorEdits.setTerrain(it, terrain) }
++        }
++    }
++
++    private fun itemsTab(table: Table) {
++        val ruleset = gameInfo.ruleset
++        val civ = selectedCiv()
++        table.civPicker()
++        table.toolButton("Claim tile") { tile ->
++            val city = civ.cities.minByOrNull { it.getCenterTile().aerialDistanceTo(tile) }
++            if (city == null) "${civ.civName} has no city"
++            else if (tile.isCityCenter()) "Cannot claim a city center"
++            else {
++                tile.getCity()?.expansion?.relinquishOwnership(tile)
++                city.expansion.takeOwnership(tile)
++                null
++            }
++        }
++        table.toolButton("Reveal tile") { it.setExplored(civ, true); null }
++        table.toolButton("Hide tile") { it.setExplored(civ, false); null }
++        table.action("Reveal whole map") {
++            perform {
++                for (tile in gameInfo.tileMap.tileList) tile.setExplored(civ, true)
++                null
++            }
++        }
++
++        table.heading("Roads")
++        table.toolButton("Road") { EditorEdits.setRoad(it, RoadStatus.Road) }
++        table.toolButton("Railroad") { EditorEdits.setRoad(it, RoadStatus.Railroad) }
++        table.toolButton("No road") { it.removeRoad(); null }
++
++        table.heading("Improvements")
++        table.toolButton("No improvement") {
++            if (it.isCityCenter()) "Not on a city center" else { it.removeImprovement(); null }
++        }
++        for (improvement in ruleset.tileImprovements.values) {
++            // Roads have their own tools, removals are not things that can be placed
++            if (RoadStatus.entries.any { it.name == improvement.name } || improvement.name.startsWith("Remove ")) continue
++            table.toolButton(improvement.name) {
++                if (it.isCityCenter()) "Not on a city center"
++                else { it.setImprovement(improvement, civ); null }
++            }
++        }
++
++        table.heading("Resources")
++        table.toolButton("No resource") { it.tileResource = null; it.setTerrainTransients(); null }
++        for (resource in ruleset.tileResources.values)
++            table.toolButton(resource.name) { it.setTileResource(resource); it.setTerrainTransients(); null }
++    }
++
++    private fun unitsTab(table: Table) {
++        val civ = selectedCiv()
++        table.civPicker()
++        table.toolButton("Delete units on tile") { tile ->
++            val units = tile.getUnits().toList()
++            if (units.isEmpty()) "No units there"
++            else { for (unit in units) unit.destroy(); null }
++        }
++        table.toolButton("Heal and refresh") { tile ->
++            val units = tile.getUnits().toList()
++            if (units.isEmpty()) "No units there"
++            else {
++                for (unit in units) {
++                    unit.health = 100
++                    unit.currentMovement = unit.getMaxMovement().toFloat()
++                }
++                null
++            }
++        }
++        table.toolButton("+30 XP") { tile ->
++            val units = tile.getUnits().filter { it.isMilitary() }.toList()
++            if (units.isEmpty()) "No military units there"
++            else { for (unit in units) unit.promotions.XP += 30; null }
++        }
++        table.heading("Spawn")
++        for (baseUnit in gameInfo.ruleset.units.values)
++            table.toolButton(baseUnit.name) {
++                if (civ.units.placeUnitNearTile(it.position, baseUnit) == null) "No room for ${baseUnit.name}"
++                else null
++            }
++    }
++
++    private fun citiesTab(table: Table) {
++        val civ = selectedCiv()
++        table.civPicker()
++        table.toolButton("Found city") { tile ->
++            if (!civ.isMajorCiv && !civ.isCityState) "This civ cannot own cities"
++            else if (!tile.isLand || tile.isImpassible()) "Needs passable land"
++            else if (tile.isCityCenter() || tile.neighbors.any { it.isCityCenter() }) "Too close to a city"
++            else { civ.addCity(tile.position); null }
++        }
++        fun cityTool(name: String, action: (com.unciv.logic.city.City) -> Unit) =
++            table.toolButton(name) { tile ->
++                val city = tile.getCity()
++                if (city == null) "Tap a tile inside a city" else { action(city); null }
++            }
++        cityTool("Population +1") { it.population.setPopulation(it.population.population + 1) }
++        cityTool("Population -1") { it.population.setPopulation((it.population.population - 1).coerceAtLeast(1)) }
++        cityTool("Full health") { it.health = it.getMaxHealth() }
++        cityTool("Delete city") { it.destroyCity(overrideSafeties = true) }
++        table.heading("Add or remove building")
++        for (building in gameInfo.ruleset.buildings.values)
++            cityTool(building.name) {
++                if (it.cityConstructions.isBuilt(building.name)) it.cityConstructions.removeBuilding(building)
++                else it.cityConstructions.addBuilding(building)
++            }
++    }
++
++    private fun playersTab(table: Table) {
++        val civ = selectedCiv()
++        val me = worldScreen.viewingCiv
++        table.civPicker()
++        for ((stat, amount) in listOf(Stat.Gold to 1000, Stat.Culture to 500, Stat.Science to 500, Stat.Faith to 500)) {
++            table.action("+$amount ${stat.name}") { perform { civ.addStat(stat, amount); null } }
++        }
++
++        if (civ != me && !civ.isBarbarian && !me.isSpectator && !civ.isDefeated()) {
++            val atWar = me.isAtWarWith(civ)
++            table.action(if (atWar) "Make peace with me" else "Declare war on me") {
++                perform {
++                    val diplomacy = civ.getDiplomacyManagerOrMeet(me)
++                    if (atWar) diplomacy.makePeace()
++                    else diplomacy.declareWar(DeclareWarReason(WarType.DirectWar))
++                    null
++                }
++            }
++        }
++        if (!civ.isMajorCiv) return
++
++        table.heading("Technologies (tap to toggle)")
++        for (tech in gameInfo.ruleset.technologies.values) {
++            val known = civ.tech.isResearched(tech.name)
++            table.action(tech.name, known) {
++                perform {
++                    if (known) civ.tech.techsResearched.removeAll { it == tech.name }
++                    else civ.tech.addTechnology(tech.name, false)
++                    null
++                }
++            }
++        }
++        table.heading("Policies (tap to toggle)")
++        for (policy in gameInfo.ruleset.policies.values) {
++            if (policy.name.endsWith(" Complete")) continue
++            val adopted = civ.policies.isAdopted(policy.name)
++            table.action(policy.name, adopted) {
++                perform {
++                    if (adopted) civ.policies.removePolicy(policy, assumeWasFree = true)
++                    else {
++                        civ.policies.freePolicies++
++                        civ.policies.adopt(policy)
++                    }
++                    null
++                }
++            }
++        }
++    }
++    //endregion
++}
+diff --git a/core/src/com/unciv/ui/screens/worldscreen/worldmap/WorldMapHolder.kt b/core/src/com/unciv/ui/screens/worldscreen/worldmap/WorldMapHolder.kt
+index d7b4023..c7ac88a 100644
+--- a/core/src/com/unciv/ui/screens/worldscreen/worldmap/WorldMapHolder.kt
++++ b/core/src/com/unciv/ui/screens/worldscreen/worldmap/WorldMapHolder.kt
+@@ -166,6 +166,10 @@ class WorldMapHolder(
+ 
+     fun onTileClicked(tileView: TileView) {
+         removeUnitActionOverlay()
++        if (worldScreen.editor.onTileTapped(tileView)) {
++            selectedTile = tileView
++            return
++        }
+         selectedTile = tileView
+         unitMovementPaths.clear()
+         unitConnectRoadPaths.clear()
+@@ -229,6 +233,7 @@ class WorldMapHolder(
+     }
+ 
+     private fun onTileRightClicked(unitView: MapUnitView, tileView: TileView) {
++        if (worldScreen.editor.isOpen) return
+         if (unitView.getTile() == tileView) return
+         removeUnitActionOverlay()
+         selectedTile = tileView
