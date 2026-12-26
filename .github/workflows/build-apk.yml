@@ -2,7 +2,7 @@ name: Build editor APK
 on:
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   apk:
     runs-on: ubuntu-latest
@@ -27,7 +27,16 @@ jobs:
       - name: Build
         working-directory: unciv
         run: ./gradlew :android:assembleDebug
-      - uses: actions/upload-artifact@v4
-        with:
-          name: unciv-editor-apk
-          path: unciv/android/build/outputs/apk/debug/*.apk
+      - name: Check the APK
+        run: |
+          APK=$(ls unciv/android/build/outputs/apk/debug/*.apk | head -1)
+          cp "$APK" Unciv-editor.apk
+          TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          sha256sum Unciv-editor.apk
+          "$TOOLS/apksigner" verify --verbose Unciv-editor.apk
+          "$TOOLS/zipalign" -c -v 4 Unciv-editor.apk > /dev/null
+          "$TOOLS/aapt2" dump badging Unciv-editor.apk
+      - name: Publish the APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "build-${{ github.run_number }}" Unciv-editor.apk --repo "${{ github.repository }}" --title "Editor build ${{ github.run_number }}" --notes "Unciv with in-game editor, built from ${{ github.sha }}"
